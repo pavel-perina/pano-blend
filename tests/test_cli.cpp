@@ -147,3 +147,23 @@ TEST(Cli, MissingResponseFileFailsWithClearError) {
     EXPECT_FALSE(r.ok);
     EXPECT_NE(r.output.find("cannot open response file"), std::string::npos);
 }
+
+// --depth picks the output depth; without it the output follows the inputs
+// (8-bit test data here, then the 16-bit result of the first run).
+TEST(Cli, OutputDepthFollowsInputsUnlessOverridden) {
+    const auto quoted = [](const std::string& name) {
+        return "\"" + (tempDir() / name).string() + "\"";
+    };
+    const std::string d16 = quoted("depth16.tif"), out = quoted("depth_out.tif");
+    const auto has = [](const RunResult& r, const char* s) {
+        return r.ok && r.output.find(s) != std::string::npos;
+    };
+    EXPECT_TRUE(has(run(kP1 + " " + kP2 + " -o " + out), "(8-bit)"));
+    EXPECT_TRUE(has(run(kP1 + " " + kP2 + " --depth=16 -o " + d16), "(16-bit)"));
+    EXPECT_TRUE(has(run(d16 + " " + kP2 + " -o " + out), "(16-bit)"));
+    EXPECT_TRUE(has(run(d16 + " " + kP2 + " -d 8 -o " + out), "(8-bit)"));
+
+    const RunResult bad = run(kP1 + " " + kP2 + " -d 32 -o " + out);
+    EXPECT_FALSE(bad.ok);
+    EXPECT_NE(bad.output.find("expected 8 or 16"), std::string::npos);
+}

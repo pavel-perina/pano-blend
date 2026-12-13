@@ -56,6 +56,7 @@ struct Options {
     std::string           load_label_map;  // if set, blend from this label map
     bool                  seam_verbose = false;
     int                   levels = 5;      // pyramid blend levels (-l/--levels)
+    int                   depth = 0;       // output bits per sample (0 = as inputs)
     CanvasGeometry        canvas_geom;     // -f geometry override (0 = auto)
 };
 
@@ -70,6 +71,7 @@ static void usage(const char* argv0) {
     std::println(stderr, "  -LoadLabelMap F  blend using a label map from -SeamMaskOnly (skips seam finding)");
     std::println(stderr, "  -SeamVerbose     write per-step debug TIFFs (error/seam/seam_viz) + labelmap_viz/legend");
     std::println(stderr, "  -l N / --levels N  pyramid blend levels, 1-29 (default 5; enblend compat)");
+    std::println(stderr, "  -d N / --depth N   output bits per channel, 8 or 16 (default: deepest input)");
     std::println(stderr, "  @file            read arguments from a response file, one per line");
     std::println(stderr, "  -w [MODE]        wrap mode; accepted, wrap blending not implemented");
     std::println(stderr, "  -v               accepted and ignored (enblend compat)");
@@ -232,6 +234,20 @@ static Options parseArgs(int argc, char** argv) {
                 std::println(stderr, "error: --levels: expected 1..29, got {}", opts.levels);
                 std::exit(1);
             }
+        } else if (a == "-d" || a == "--depth" || a.starts_with("--depth=")) {
+            // enblend: output bits per channel (its 32/float depths are not supported).
+            std::string val;
+            if (a.starts_with("--depth=")) {
+                val = a.substr(8);
+            } else {
+                if (i + 1 >= args.size()) { std::println(stderr, "{}: requires argument", a); std::exit(1); }
+                val = args[++i];
+            }
+            if (val != "8" && val != "16") {
+                std::println(stderr, "error: --depth: expected 8 or 16, got '{}'", val);
+                std::exit(1);
+            }
+            opts.depth = parseInt("--depth", val);
         } else if (a == "-w" || a == "--wrap" || a.starts_with("--wrap=")) {
             // enblend wrap; bare -w means horizontal (enblend's default). The
             // mode word after -w is consumed only if it is a known mode, so an
@@ -519,9 +535,11 @@ int main(int argc, char** argv) {
     // --- Multi-band blend ---
     t0 = ms();
     read_ms = 0;
+    const int out_bits = opts.depth ? opts.depth : bits;
     cv::Mat blended;
     try {
-        blended = blend::multiBandBlend(source, rects, label_map, opts.levels);
+        blended = blend::multiBandBlend(source, rects, label_map, opts.levels,
+                                        out_bits == 16 ? CV_16U : CV_8U);
     } catch (const std::exception& e) {
         std::println(stderr, "error: {}", e.what());
         return 1;
@@ -530,12 +548,15 @@ int main(int argc, char** argv) {
 
     t0 = ms();
     try {
-        tiffio::writeTiff(opts.output, blended);
+        std::string icc_warning;
+        const std::vector<uint8_t> icc = tiffio::outputIccProfile(images, icc_warning);
+        if (!icc_warning.empty()) std::println(stderr, "warning: {}", icc_warning);
+        tiffio::writeTiff(opts.output, blended, /*compression=*/1, icc);
     } catch (const std::exception& e) {
         std::println(stderr, "error: {}", e.what());
         return 1;
     }
     std::println("  write:        {:6} ms", ms() - t0);
-    std::println("Written: {}", opts.output);
+    std::println("Written: {} ({}-bit)", opts.output, out_bits);
     return 0;
 }

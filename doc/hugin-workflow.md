@@ -86,6 +86,7 @@ its scanline reader would otherwise misread:
 | Layout | strip-based (**tiled TIFFs rejected**) |
 | Channel layout | contiguous / interleaved (**planar-separate rejected**) |
 | Photometric | RGB or grayscale (MINISBLACK / MINISWHITE); alpha optional |
+| Colour profile | ICC profile is copied to the output; all inputs should share one (no conversion, differing profiles warn) |
 | Position | `XPOSITION`/`YPOSITION` tags, or `-xoff`/`-yoff` on the command line |
 
 If a layer lacks position tags, override per-image on the command line — the

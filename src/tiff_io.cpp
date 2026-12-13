@@ -118,6 +118,12 @@ TiffImage describe(TIFF* tif, const Header& hd, const std::string& path,
     result.canvas_w  = static_cast<int>(canvas_w);
     result.canvas_h  = static_cast<int>(canvas_h);
     result.grayscale = hd.is_gray;
+    uint32_t icc_size = 0;
+    void*    icc_data = nullptr;
+    if (TIFFGetField(tif, TIFFTAG_ICCPROFILE, &icc_size, &icc_data) && icc_data) {
+        const auto* bytes = static_cast<const uint8_t*>(icc_data);
+        result.icc.assign(bytes, bytes + icc_size);
+    }
     result.path      = path;
     return result;
 }
@@ -175,9 +181,34 @@ cv::Size canvasSize(const std::vector<TiffImage>& images) {
     return { w, h };
 }
 
-void writeTiff(const std::string& path, const cv::Mat& mat, int compression) {
+std::vector<uint8_t> outputIccProfile(const std::vector<TiffImage>& images,
+                                      std::string& warning) {
+    const auto src = std::ranges::find_if(
+        images, [](const TiffImage& im) { return !im.icc.empty(); });
+    if (src == images.end()) return {};
+
+    // ICC header: bytes 16..19 hold the profile's colour space signature.
+    if (src->icc.size() < 128 ||
+        !std::equal(src->icc.begin() + 16, src->icc.begin() + 20, "RGB ")) {
+        warning = std::format("'{}': ICC profile is not an RGB profile, not copied "
+                              "to the output", src->path);
+        return {};
+    }
+    for (const TiffImage& im : images)
+        if (im.icc != src->icc) {
+            warning = std::format(
+                "'{}' {} '{}'; colours are not converted and the output gets the latter's",
+                im.path, im.icc.empty() ? "has no ICC profile, unlike"
+                                        : "has a different ICC profile than", src->path);
+            break;
+        }
+    return src->icc;
+}
+
+void writeTiff(const std::string& path, const cv::Mat& mat, int compression,
+               const std::vector<uint8_t>& icc) {
     // CV_32F [0,1] → 8-bit; CV_8U/CV_16U pass through at their native depth
-    // (16-bit is used for label maps with more than 255 images).
+    // (16-bit is used for label maps and 16-bit panoramas).
     cv::Mat u8;
     if (mat.depth() == CV_32F)
         mat.convertTo(u8, CV_8U, 255.0);
@@ -188,12 +219,6 @@ void writeTiff(const std::string& path, const cv::Mat& mat, int compression) {
 
     const int ch   = u8.channels();
     const int bits = (u8.depth() == CV_16U) ? 16 : 8;
-
-    // OpenCV stores color as BGR(A); TIFF expects RGB(A) — swap for multi-channel.
-    if (ch == 4)
-        cv::cvtColor(u8, u8, cv::COLOR_BGRA2RGBA);
-    else if (ch == 3)
-        cv::cvtColor(u8, u8, cv::COLOR_BGR2RGB);
 
     TIFF* tif = TIFFOpen(path.c_str(), "w");
     if (!tif)
@@ -215,10 +240,22 @@ void writeTiff(const std::string& path, const cv::Mat& mat, int compression) {
         TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, extra);
     }
 
-    for (int y = 0; y < u8.rows; ++y)
-        TIFFWriteScanline(tif, u8.ptr(y), static_cast<uint32_t>(y));
+    if (!icc.empty())
+        TIFFSetField(tif, TIFFTAG_ICCPROFILE, static_cast<uint32_t>(icc.size()), icc.data());
 
+    // OpenCV stores color as BGR(A); TIFF expects RGB(A). Swapped one row at a
+    // time, so no second copy of the whole canvas is needed.
+    cv::Mat row;
+    bool ok = true;
+    for (int y = 0; y < u8.rows && ok; ++y) {
+        if (ch == 4)      cv::cvtColor(u8.row(y), row, cv::COLOR_BGRA2RGBA);
+        else if (ch == 3) cv::cvtColor(u8.row(y), row, cv::COLOR_BGR2RGB);
+        else              u8.row(y).copyTo(row);
+        ok = TIFFWriteScanline(tif, row.ptr(), static_cast<uint32_t>(y)) >= 0;
+    }
+    ok = TIFFFlush(tif) && ok;
     TIFFClose(tif);
+    if (!ok) throw std::runtime_error("Error writing (disk full?): " + path);
 }
 
 } // namespace tiffio

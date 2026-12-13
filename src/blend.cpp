@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace blend {
@@ -68,16 +69,40 @@ static void fillHoles(cv::Mat& bgr, const cv::Mat& present, int band) {
     }
 }
 
+// Fixed-point blend result + coverage mask → BGRA at T's full range. Goes
+// straight to the output so no canvas-sized intermediates are needed.
+template <class T>
+static cv::Mat composeOutput(const cv::Mat& bgr_16s, const cv::Mat& mask) {
+    constexpr int   kMax   = std::numeric_limits<T>::max();
+    constexpr float kScale = static_cast<float>(kMax / (255.0 * kFixedScale));
+    cv::Mat out(bgr_16s.size(), CV_MAKETYPE(cv::DataType<T>::depth, 4));
+    cv::parallel_for_(cv::Range(0, out.rows), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const cv::Vec3s* src = bgr_16s.ptr<cv::Vec3s>(y);
+            const uint8_t*   m   = mask.ptr<uint8_t>(y);
+            cv::Vec<T, 4>*   dst = out.ptr<cv::Vec<T, 4>>(y);
+            for (int x = 0; x < out.cols; ++x) {
+                for (int c = 0; c < 3; ++c)
+                    dst[x][c] = cv::saturate_cast<T>(src[x][c] * kScale);
+                dst[x][3] = static_cast<T>(m[x] ? kMax : 0);
+            }
+        }
+    });
+    return out;
+}
+
 cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
                        const std::vector<cv::Rect>& rects,
-                       const cv::Mat& label_map, int num_bands) {
+                       const cv::Mat& label_map, int num_bands, int depth) {
     CV_Assert(rects.size() == crops.size());
-    return multiBandBlend([&](int i) { return crops[i]; }, rects, label_map, num_bands);
+    return multiBandBlend([&](int i) { return crops[i]; }, rects, label_map,
+                          num_bands, depth);
 }
 
 cv::Mat multiBandBlend(const CropSource& source,
                        const std::vector<cv::Rect>& rects,
-                       const cv::Mat& label_map, int num_bands) {
+                       const cv::Mat& label_map, int num_bands, int depth) {
+    CV_Assert(depth == CV_8U || depth == CV_16U);
     const int N = static_cast<int>(rects.size());
     const cv::Rect canvas_rect(0, 0, label_map.cols, label_map.rows);
 
@@ -132,19 +157,8 @@ cv::Mat multiBandBlend(const CropSource& source,
     cv::Mat dst_bgr, dst_mask;
     blender.blend(dst_bgr, dst_mask);  // CV_16SC3 + CV_8UC1
 
-    // Convert back to CV_8UC3, then re-attach alpha
-    cv::Mat dst_8u;
-    dst_bgr.convertTo(dst_8u, CV_8U, 1.0 / kFixedScale);
-    dst_bgr.release();
-
-    std::vector<cv::Mat> chs;
-    cv::split(dst_8u, chs);
-    dst_8u.release();
-    chs.push_back(dst_mask);
-
-    cv::Mat out;
-    cv::merge(chs, out);
-    return out;
+    return depth == CV_16U ? composeOutput<uint16_t>(dst_bgr, dst_mask)
+                           : composeOutput<uint8_t>(dst_bgr, dst_mask);
 }
 
 } // namespace blend

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <opencv2/core.hpp>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ struct TiffImage {
     int         canvas_w = 0;  // Pixar IMAGEFULLWIDTH tag (0 = not set)
     int         canvas_h = 0;  // Pixar IMAGEFULLLENGTH tag (0 = not set)
     bool        grayscale = false;  // true if source was grayscale (R=G=B internally)
+    std::vector<uint8_t> icc;       // embedded ICC profile (empty = none)
     std::string path;
 };
 
@@ -40,10 +42,20 @@ TiffImage readTiffInfo(const std::string& path, int xoff = kNoPos, int yoff = kN
 // Compute full canvas dimensions from a set of images (headers are enough).
 cv::Size canvasSize(const std::vector<TiffImage>& images);
 
+// The ICC profile to embed in an RGB composite of |images|: the first one
+// present. Pixels are never colour-converted, so |warning| is set when some
+// image's profile differs (or is missing), or when the profile is not an RGB
+// one (nothing is returned then — it would be invalid in an RGB file).
+std::vector<uint8_t> outputIccProfile(const std::vector<TiffImage>& images,
+                                      std::string& warning);
+
 // Write a mat to a TIFF file (Deflate compressed with horizontal predictor,
-// alpha-tagged).  Accepts CV_8UC1/3/4 or CV_32FC1/3/4 (auto-converted to 8-bit).
+// alpha-tagged).  Accepts CV_8U or CV_16U (written at that depth) or
+// CV_32F (auto-converted to 8-bit) with 1, 3 or 4 channels.
 // compression: 1=fastest … 9=smallest (zlib level; default 1 — the predictor
 // recovers most of the ratio and higher levels cost seconds on big canvases).
-void writeTiff(const std::string& path, const cv::Mat& mat, int compression = 1);
+// icc: ICC profile to embed (empty = none).
+void writeTiff(const std::string& path, const cv::Mat& mat, int compression = 1,
+               const std::vector<uint8_t>& icc = {});
 
 } // namespace tiffio

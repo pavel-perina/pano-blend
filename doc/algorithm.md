@@ -190,4 +190,5 @@ The blender then blends level by level using the Gaussian pyramid of the territo
 boundary as a smooth weight: at coarse levels the transition zone is wide (smooth
 colour blending), at fine levels it is narrow (sharp texture blending), so the
 seam is invisible across all spatial frequencies. Number of bands: 5 (default,
-matches SmartBlend). The result is `CV_8UC4` BGRA.
+matches SmartBlend). The result is BGRA, 8 or 16 bits
+per channel (`--depth`; by default as deep as the inputs).

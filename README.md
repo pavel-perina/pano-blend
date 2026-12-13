@@ -73,6 +73,7 @@ pano-blend left.tif right.tif -xoff 850 -yoff 0 -o pano.tif
 | `-LoadLabelMap F` | blend using a label map from `-SeamMaskOnly` (skips seam finding) |
 | `-SeamVerbose` | write per-step debug TIFFs plus a colorized `labelmap_viz.tif` + `labelmap_legend.tif` |
 | `-l N`, `--levels N` | pyramid blend levels, 1–29 (default 5; enblend-compatible) |
+| `-d N`, `--depth N` | output bits per channel, 8 or 16 (default: 16 if any input is 16-bit, else 8; enblend-compatible) |
 | `@file` | read arguments from a response file, one per line (Hugin emits these on Windows) |
 | `-w [MODE]`, `--wrap[=MODE]` | parsed for enblend compatibility; wrap blending not implemented (warns unless `none`) |
 | `-v` | accepted and ignored (enblend compatibility) |

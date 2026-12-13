@@ -181,3 +181,36 @@ TEST(MultiBandBlend, BlownOutSkyStaysWhiteAcrossSeam) {
     ASSERT_GT(clipped, 100000);     // the scene really has a blown-out area
     EXPECT_EQ(not_white, 0) << "darkest blown-out pixel: " << darkest;
 }
+
+// 16-bit output must carry real precision, not widened 8-bit values: a smooth
+// ramp blended with itself across a seam has to come back well within half an
+// 8-bit step (128/65535) and keep thousands of distinct levels.
+TEST(MultiBandBlend, SixteenBitOutputKeepsFineTones) {
+    const int W = 900, H = 300;
+    cv::Mat ramp(H, W, CV_32FC4);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const float v = static_cast<float>(y * W + x) / (W * H - 1);
+            ramp.at<cv::Vec4f>(y, x) = {v, v, v, 1.0f};
+        }
+    const cv::Rect r1(0, 0, 560, H), r2(340, 0, 560, H);
+    cv::Mat label(H, W, CV_16UC1, cv::Scalar(1));
+    label.colRange(450, W).setTo(2);
+
+    const cv::Mat out = blend::multiBandBlend(
+        {ramp(r1).clone(), ramp(r2).clone()}, {r1, r2}, label, 5, CV_16U);
+    ASSERT_EQ(out.type(), CV_16UC4);
+
+    std::vector<bool> seen(65536, false);
+    double worst = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const cv::Vec4w& p = out.at<cv::Vec4w>(y, x);
+            ASSERT_EQ(p[3], 65535);
+            seen[p[0]] = true;
+            worst = std::max(worst, std::abs(
+                p[0] - ramp.at<cv::Vec4f>(y, x)[0] * 65535.0));
+        }
+    EXPECT_LT(worst, 128);
+    EXPECT_GT(std::count(seen.begin(), seen.end(), true), 10000);
+}

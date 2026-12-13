@@ -45,6 +45,8 @@ pano-blend img1.tif img2.tif -o out.tif -SeamVerbose   # debug TIFFs
   may nest); Hugin uses these on Windows for long command lines
 - `-l N` / `--levels[=]N` — pyramid blend levels, validated 1..29 (default 5);
   fillHoles reach `8<<levels` is int64-clamped in blend.cpp for large N
+- `-d N` / `--depth[=]N` — output bits per channel, 8 or 16; default is the
+  deepest input. 16-bit output carries ~14 bits of pyramid precision (kFixedScale)
 - `-w [MODE]` / `--wrap[=MODE]` — parsed (mode word never eaten as a filename);
   wrap blending itself not implemented, warns unless mode is none/open
 - `-v` accepted and ignored (enblend compat)
@@ -80,7 +82,7 @@ src/main.cpp                — CLI parser, pipeline driver
 src/labelmap.h / labelmap.cpp — placementOrder (Prim from center), accumulate
                               (sequential label map; per-step debug callback)
 src/seam.h   / seam.cpp     — computeError, findSeam (coarse-to-fine), visualizeSeam
-src/blend.h  / blend.cpp    — multiBandBlend (N images + label map → CV_8UC4)
+src/blend.h  / blend.cpp    — multiBandBlend (N images + label map → 8U/16U BGRA)
 src/tiff_io.h / tiff_io.cpp — readTiff (with position tags), writeTiff (libtiff, Deflate)
 src/colors.h / colors.cpp   — OKLab/OKLCh conversions (H in degrees)
 tests/test_input.cpp        — GTest: validates p1.tif / p2.tif pixel values
@@ -102,6 +104,8 @@ tools/colorize_mask.py      — OkLrCh palette visualization of label maps
     level 6 cost seconds on big canvases)
   - EXTRASAMPLE_UNASSALPHA tag for 4-channel images
   - BGRA→RGBA channel reorder (OpenCV stores BGR internally)
+- The output embeds the first input ICC profile (`outputIccProfile`); pixels are
+  never colour-converted, differing profiles only warn
 - `readTiff()` reads TIFFTAG_XPOSITION/YPOSITION for canvas placement
 - `readTiff()` rejects with a clear error what the scanline reader would
   silently misread: tiled TIFFs, planar-separate layout, non-uint sample formats

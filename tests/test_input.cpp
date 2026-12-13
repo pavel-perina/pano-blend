@@ -1,3 +1,8 @@
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <vector>
+
 #include "tiff_io.h"
 #include <gtest/gtest.h>
 
@@ -81,4 +86,36 @@ TEST(ReadTiffInfo, MatchesFullReadWithoutPixels) {
     EXPECT_EQ(info.x, full.x);
     EXPECT_EQ(info.y, full.y);
     EXPECT_EQ(info.grayscale, full.grayscale);
+}
+
+// ICC profiles: survive write + read, and the choice for the composite warns
+// whenever the inputs do not all agree (pixels are never colour-converted).
+TEST(IccProfile, RoundTripsAndWarnsOnMismatch) {
+    const auto profile = [](const std::string& space, uint8_t fill) {
+        std::vector<uint8_t> p(200, fill);
+        std::copy(space.begin(), space.end(), p.begin() + 16);
+        return p;
+    };
+    const auto a = profile("RGB ", 1), b = profile("RGB ", 2), g = profile("GRAY", 1);
+
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "pano-blend-icc-test.tif").string();
+    tiffio::writeTiff(path, cv::Mat(4, 4, CV_16UC4, cv::Scalar::all(65535)), 1, a);
+    EXPECT_EQ(tiffio::readTiffInfo(path).icc, a);
+    std::filesystem::remove(path);
+
+    const auto choose = [](const std::vector<std::vector<uint8_t>>& iccs, bool& warned) {
+        std::vector<tiffio::TiffImage> images(iccs.size());
+        for (size_t i = 0; i < iccs.size(); ++i) images[i].icc = iccs[i];
+        std::string warning;
+        const auto out = tiffio::outputIccProfile(images, warning);
+        warned = !warning.empty();
+        return out;
+    };
+    bool warned = false;
+    EXPECT_EQ(choose({a, a}, warned), a);                          EXPECT_FALSE(warned);
+    EXPECT_TRUE(choose({{}, {}}, warned).empty());                 EXPECT_FALSE(warned);
+    EXPECT_EQ(choose({a, b}, warned), a);                          EXPECT_TRUE(warned);
+    EXPECT_EQ(choose({{}, a}, warned), a);                         EXPECT_TRUE(warned);
+    EXPECT_TRUE(choose({g, g}, warned).empty());                   EXPECT_TRUE(warned);
 }
