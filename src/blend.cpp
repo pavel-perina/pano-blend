@@ -10,6 +10,16 @@
 
 namespace blend {
 
+// Fixed-point scale of the CV_16S values fed to MultiBandBlender.  Its 16S
+// path truncates toward zero at every level — feed() accumulates
+// static_cast<short>(src * w), and normalizeUsingWeightMap divides by
+// (w + 1e-5), so even w == 1 drops every coefficient by one unit.  At 0..255
+// that is a whole 8-bit level per pyramid level: a single image round-trips
+// ~1 level darker with ±11 noise at 5 levels (white -> 250 at 7).  ×64 makes
+// a unit 1/64 level (exact round-trip in tests); 255·64 = 16320 leaves 2×
+// int16 headroom for Laplacian overshoot, ×128 would leave none.
+static constexpr double kFixedScale = 64.0;
+
 // Fill non-present (transparent) pixels of a fed crop with their nearest
 // present colour.  MultiBandBlender builds the image's Laplacian pyramid over
 // the whole fed rect — transparent pixels arrive as black (0,0,0) and, at
@@ -93,7 +103,7 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
         const cv::Rect roi = cv::boundingRect(present);
         if (roi.empty()) continue;
 
-        // Convert float BGRA [0,1] → CV_16SC3 [0,255], filling transparent
+        // Convert float BGRA [0,1] → CV_16SC3 [0,255·kFixedScale], filling transparent
         // pixels with the nearest valid colour first (no black-halo bleed).
         cv::Mat bgr, bgr_16s;
         cv::cvtColor(img(roi), bgr, cv::COLOR_BGRA2BGR);
@@ -103,7 +113,7 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
         const int reach = static_cast<int>(
             std::min<int64_t>(int64_t{8} << num_bands, INT_MAX));
         fillHoles(bgr, present(roi), reach);
-        bgr.convertTo(bgr_16s, CV_16SC3, 255.0);
+        bgr.convertTo(bgr_16s, CV_16SC3, 255.0 * kFixedScale);
 
         blender.feed(bgr_16s, mask(roi), on_canvas.tl() + roi.tl());
     }
@@ -113,7 +123,7 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
 
     // Convert back to CV_8UC3, then re-attach alpha
     cv::Mat dst_8u;
-    dst_bgr.convertTo(dst_8u, CV_8U);
+    dst_bgr.convertTo(dst_8u, CV_8U, 1.0 / kFixedScale);
 
     std::vector<cv::Mat> chs;
     cv::split(dst_8u, chs);

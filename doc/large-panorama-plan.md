@@ -134,6 +134,9 @@ raster) and add the center-out heuristic later.
 - [ ] Apron-tiled multi-band executor consuming the global label map.
 - [ ] Apron sizing `kernel_radius · 2^levels`; origin-align to lattice; write center only.
 - [ ] `levels` cap knob (bounds apron) / optional global coarse levels.
+- [ ] Pyramid arithmetic in float (or fixed-point with fractional bits, like
+      `blend::kFixedScale`) — OpenCV's 16S MultiBandBlender truncates at every
+      level; at plain 0..255 that is ~1 level of darkening + noise per level.
 
 ### Phase 4 — Pyramidal BigTIFF output
 - [ ] BigTIFF (`w8`), tiled 512², overview IFDs.

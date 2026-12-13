@@ -124,6 +124,10 @@ tools/colorize_mask.py      — OkLrCh palette visualization of label maps
 - OKLch H field is in **degrees** (see `convLchToLab` in colors.cpp)
 - `cv::detail::GCGraph` is in `<opencv2/imgproc/detail/gcgraph.hpp>`
 - `cv::detail::MultiBandBlender` needs `find_package(OpenCV … stitching)`
+- `MultiBandBlender` CV_16S path truncates toward zero at every pyramid level
+  (and divides by `w + 1e-5`): fed 0..255 it darkens ~1 level, ±11 noise at 5
+  levels. We feed ×64 fixed point (`kFixedScale` in blend.cpp); round-trip test
+  `PyramidRoundTripIsIdentity` and `BlownOutSkyStaysWhiteAcrossSeam` guard it
 
 ## What's next
 

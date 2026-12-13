@@ -2,6 +2,9 @@
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
 
+#include <algorithm>
+#include <cmath>
+
 // Synthetic-data regression tests for blend::multiBandBlend. Everything is
 // generated in-memory at small sizes — no test images needed.
 
@@ -87,4 +90,94 @@ TEST(MultiBandBlend, LabelsAbove255Survive) {
     EXPECT_NEAR(p[0], 200, 20);
     EXPECT_NEAR(p[1], 200, 20);
     EXPECT_NEAR(p[2], 200, 20);
+}
+
+// Pyramid split/merge identity: with nothing to blend (one image, or two
+// identical copies under an arbitrary label map) the Laplacian decomposition
+// and reconstruction must give the input back. MultiBandBlender's CV_16S path
+// truncates at every level; fed at plain 0..255 this came out ~1 level dark
+// with max error 11 at 5 levels (white -> 250 at 7). See kFixedScale.
+TEST(MultiBandBlend, PyramidRoundTripIsIdentity) {
+    const int W = 200, H = 120;
+    cv::Mat img(H, W, CV_32FC4);
+    cv::RNG rng(1234);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            cv::Vec4f& p = img.at<cv::Vec4f>(y, x);
+            for (int c = 0; c < 3; ++c) p[c] = rng.uniform(0, 256) / 255.0f;
+            p[3] = 1.0f;
+        }
+    cv::Mat flat(H, W, CV_32FC4, cv::Scalar(77 / 255.0, 128 / 255.0, 1.0, 1.0));
+
+    const cv::Rect r(0, 0, W, H);
+    cv::Mat one(H, W, CV_16UC1, cv::Scalar(1)), checker = one.clone();
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if ((x / 37 + y / 23) & 1) checker.at<uint16_t>(y, x) = 2;
+
+    auto maxErr = [&](const cv::Mat& out, const cv::Mat& ref) {
+        int worst = 0;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                for (int c = 0; c < 3; ++c)
+                    worst = std::max(worst, std::abs(
+                        out.at<cv::Vec4b>(y, x)[c] -
+                        cvRound(ref.at<cv::Vec4f>(y, x)[c] * 255.0f)));
+        return worst;
+    };
+    for (int levels : {1, 5, 7}) {
+        EXPECT_EQ(maxErr(blend::multiBandBlend({img}, {r}, one, levels), img), 0)
+            << "single noise image, levels " << levels;
+        EXPECT_EQ(maxErr(blend::multiBandBlend({flat}, {r}, one, levels), flat), 0)
+            << "single flat image, levels " << levels;
+        EXPECT_LE(maxErr(blend::multiBandBlend({img, img}, {r, r}, checker, levels), img), 1)
+            << "identical pair, checker labels, levels " << levels;
+    }
+}
+
+// Blown-out sky must stay pure white across a seam. Two overlapping crops of
+// the same clipped-sky-over-dark-hill scene, with the seam running through the
+// clipped area: before kFixedScale the whole sky came out grey and blotchy
+// (mean 253, darkest 245 at 5 levels), worst around the seam and the hill.
+TEST(MultiBandBlend, BlownOutSkyStaysWhiteAcrossSeam) {
+    const int W = 900, H = 500;
+    cv::Mat scene(H, W, CV_32FC4);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            cv::Vec4f& p = scene.at<cv::Vec4f>(y, x);
+            if (y > 360 + 30 * std::sin(x / 70.0)) {    // textured dark hill
+                const float n = static_cast<float>(
+                    0.12 + 0.05 * std::sin(x * 0.9) * std::sin(y * 0.7));
+                p = {n * 0.6f, n * 1.3f, n, 1.0f};
+            } else {                                    // sky with clipped glow
+                const double d = std::hypot(x - 450.0, y - 130.0);
+                const float g = static_cast<float>(
+                    1.3 * std::exp(-d * d / (2 * 230.0 * 230.0)));
+                p = {std::min(1.0f, 0.75f + g), std::min(1.0f, 0.5f + g),
+                     std::min(1.0f, 0.3f + g), 1.0f};
+            }
+        }
+
+    const cv::Rect r1(0, 0, 560, H), r2(340, 0, 560, H);
+    cv::Mat label(H, W, CV_16UC1, cv::Scalar(1));
+    for (int y = 0; y < H; ++y)
+        for (int x = 450 + static_cast<int>(50 * std::sin(y / 40.0)); x < W; ++x)
+            label.at<uint16_t>(y, x) = 2;
+
+    const cv::Mat out = blend::multiBandBlend(
+        {scene(r1).clone(), scene(r2).clone()}, {r1, r2}, label, 5);
+
+    int clipped = 0, not_white = 0, darkest = 255;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const cv::Vec4f& s = scene.at<cv::Vec4f>(y, x);
+            if (s[0] < 1.0f || s[1] < 1.0f || s[2] < 1.0f) continue;
+            ++clipped;
+            const cv::Vec4b& p = out.at<cv::Vec4b>(y, x);
+            const int v = std::min({p[0], p[1], p[2]});
+            darkest = std::min(darkest, v);
+            if (v < 255) ++not_white;
+        }
+    ASSERT_GT(clipped, 100000);     // the scene really has a blown-out area
+    EXPECT_EQ(not_white, 0) << "darkest blown-out pixel: " << darkest;
 }
