@@ -130,3 +130,43 @@ TEST(Accumulate, TripleOverlapInvariantsHold) {
                     << " does not cover, at (" << x << "," << y << ")";
         }
 }
+
+// The integer mosaic must be lossless for samples of its own depth: seams cut
+// against it have to match the CV_32F mosaic exactly. Also pins the loading
+// contract — each image is requested once, in placement order, and released
+// before the next one is requested (memory independent of image count).
+TEST(Accumulate, IntegerMosaicIsLosslessAndLoadsOneImageAtATime) {
+    const cv::Size canvas(400, 200);
+    const std::vector<cv::Rect> rects = {
+        {0, 0, 180, 200}, {100, 0, 200, 200}, {220, 0, 180, 200}};
+    const std::vector<int> order = labelmap::placementOrder(rects);
+
+    for (const int depth : {CV_8U, CV_16U}) {
+        const float maxv = depth == CV_8U ? 255.0f : 65535.0f;
+        std::vector<cv::Mat> crops;
+        for (size_t i = 0; i < rects.size(); ++i) {
+            cv::Mat c = makeImage(canvas, rects[i], 0.6f * static_cast<float>(i))(rects[i]).clone();
+            c.forEach<cv::Vec4f>([&](cv::Vec4f& p, const int*) {
+                for (int k = 0; k < 4; ++k)     // as the TIFF reader scales samples
+                    p[k] = std::round(p[k] * maxv) * (1.0f / maxv);
+            });
+            crops.push_back(c);
+        }
+
+        std::vector<int> requested;
+        cv::Mat last;
+        const CropSource source = [&](int i) {
+            if (!last.empty())
+                EXPECT_EQ(last.u->refcount, 1) << "previous image still held";
+            requested.push_back(i);
+            last = crops[i].clone();
+            return last;
+        };
+        const cv::Mat streamed = labelmap::accumulate(
+            source, rects, canvas, order, false, nullptr, depth);
+        const cv::Mat reference = labelmap::accumulate(crops, rects, canvas, order);
+
+        EXPECT_EQ(cv::countNonZero(streamed != reference), 0) << "depth " << depth;
+        EXPECT_EQ(requested, order);
+    }
+}

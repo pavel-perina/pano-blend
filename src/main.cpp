@@ -354,17 +354,17 @@ int main(int argc, char** argv) {
 
     const int N = static_cast<int>(opts.inputs.size());
 
-    // --- Read inputs ---
+    // --- Read headers: placement needs no pixels, those load one at a time ---
     auto t0 = ms();
     std::vector<tiffio::TiffImage> images(N);
     try {
         for (int i = 0; i < N; ++i)
-            images[i] = tiffio::readTiff(opts.inputs[i].path, opts.inputs[i].xoff, opts.inputs[i].yoff);
+            images[i] = tiffio::readTiffInfo(opts.inputs[i].path, opts.inputs[i].xoff, opts.inputs[i].yoff);
     } catch (const std::exception& e) {
         std::println(stderr, "error: {}", e.what());
         return 1;
     }
-    std::println("  read:         {:6} ms  ({} images)", ms() - t0, N);
+    std::println("  headers:      {:6} ms  ({} images)", ms() - t0, N);
 
     // --- Compute canvas and place images ---
     t0 = ms();
@@ -382,8 +382,8 @@ int main(int argc, char** argv) {
 
         // Validate: warn if any image falls entirely outside the canvas
         for (int i = 0; i < N; ++i) {
-            const int ix1 = images[i].x + images[i].mat.cols;
-            const int iy1 = images[i].y + images[i].mat.rows;
+            const int ix1 = images[i].x + images[i].width;
+            const int iy1 = images[i].y + images[i].height;
             if (ix1 <= 0 || iy1 <= 0 || images[i].x >= g.width || images[i].y >= g.height) {
                 std::println(stderr, "warning: '{}' at ({},{}) falls outside canvas {}x{}",
                              images[i].path, images[i].x, images[i].y, g.width, g.height);
@@ -396,17 +396,26 @@ int main(int argc, char** argv) {
     for (int i = 0; i < N; ++i)
         std::println("  {} at ({},{})", images[i].path, images[i].x, images[i].y);
 
-    // Crops + placement rects, straight from the readers — no full-canvas
-    // per-image buffers (crops are refcounted views of the loaded mats).
-    std::vector<cv::Mat>  crops(N);
     std::vector<cv::Rect> rects(N);
     bool grayscale = true;
+    int  bits = 8;
     for (int i = 0; i < N; ++i) {
-        crops[i] = images[i].mat;
-        rects[i] = cv::Rect(images[i].x, images[i].y,
-                            images[i].mat.cols, images[i].mat.rows);
+        rects[i] = cv::Rect(images[i].x, images[i].y, images[i].width, images[i].height);
         grayscale = grayscale && images[i].grayscale;
+        bits = std::max(bits, images[i].bits);
     }
+
+    // Each pass loads an image when it needs it and drops it afterwards, so
+    // every file is decoded twice but memory does not grow with their number.
+    long long read_ms = 0;
+    const CropSource source = [&](int i) {
+        const auto tr = ms();
+        cv::Mat mat = tiffio::readTiff(images[i].path).mat;
+        if (mat.size() != rects[i].size())
+            throw std::runtime_error(std::format("'{}' changed while blending", images[i].path));
+        read_ms += ms() - tr;
+        return mat;
+    };
     std::println("  place:        {:6} ms", ms() - t0);
 
     cv::Mat label_map;
@@ -470,8 +479,14 @@ int main(int argc, char** argv) {
                              s.view.width, s.view.height, s.view.x, s.view.y);
             };
         }
-        label_map = labelmap::accumulate(crops, rects, canvas, order, grayscale, verbose_cb);
-        std::println("  label map:    {:6} ms", ms() - t0);
+        try {
+            label_map = labelmap::accumulate(source, rects, canvas, order, grayscale,
+                                             verbose_cb, bits == 16 ? CV_16U : CV_8U);
+        } catch (const std::exception& e) {
+            std::println(stderr, "error: {}", e.what());
+            return 1;
+        }
+        std::println("  label map:    {:6} ms  (reading {} ms)", ms() - t0, read_ms);
     }
 
     if (opts.seam_verbose) {
@@ -503,8 +518,15 @@ int main(int argc, char** argv) {
 
     // --- Multi-band blend ---
     t0 = ms();
-    const cv::Mat blended = blend::multiBandBlend(crops, rects, label_map, opts.levels);
-    std::println("  blend:        {:6} ms", ms() - t0);
+    read_ms = 0;
+    cv::Mat blended;
+    try {
+        blended = blend::multiBandBlend(source, rects, label_map, opts.levels);
+    } catch (const std::exception& e) {
+        std::println(stderr, "error: {}", e.what());
+        return 1;
+    }
+    std::println("  blend:        {:6} ms  (reading {} ms)", ms() - t0, read_ms);
 
     t0 = ms();
     try {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "crop_source.h"
+
 #include <opencv2/core.hpp>
 #include <functional>
 #include <vector>
@@ -33,11 +35,24 @@ using StepCallback = std::function<void(const Step&)>;
 // images — N-1 cuts. The returned label map (CV_16UC1; 0 = uncovered,
 // 1..N = image index) is the memo of that sequence: cut winners take the
 // newcomer's label, losers keep theirs.
-// crops: CV_32FC4 image crops; rects: each crop's placement in canvas
-// coordinates (rects[i].size() == crops[i].size(); may extend past the
-// canvas). order: a permutation of 0..N-1, e.g. from placementOrder().
-// Working memory is one full-canvas CV_32FC4 mosaic plus the label map;
-// per-step buffers are view-sized (newcomer rect + margin).
+// source: yields each CV_32FC4 crop, called at most once per image, in order;
+// rects: each crop's placement in canvas coordinates (same size as the crop;
+// may extend past the canvas). order: a permutation of 0..N-1, e.g. from
+// placementOrder().
+// mosaic_depth: storage of the full-canvas mosaic. CV_8U / CV_16U are lossless
+// when every crop came from samples of at most that depth, at 1/4 or 1/2 of
+// CV_32F's memory.
+// Working memory is the mosaic, the label map and one image; per-step buffers
+// are view-sized (newcomer rect + margin).
+cv::Mat accumulate(const CropSource& source,
+                   const std::vector<cv::Rect>& rects,
+                   cv::Size canvas,
+                   const std::vector<int>& order,
+                   bool grayscale = false,
+                   const StepCallback& on_step = nullptr,
+                   int mosaic_depth = CV_32F);
+
+// Convenience for crops already in memory.
 cv::Mat accumulate(const std::vector<cv::Mat>& crops,
                    const std::vector<cv::Rect>& rects,
                    cv::Size canvas,

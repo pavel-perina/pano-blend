@@ -71,8 +71,14 @@ static void fillHoles(cv::Mat& bgr, const cv::Mat& present, int band) {
 cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
                        const std::vector<cv::Rect>& rects,
                        const cv::Mat& label_map, int num_bands) {
-    const int N = static_cast<int>(crops.size());
     CV_Assert(rects.size() == crops.size());
+    return multiBandBlend([&](int i) { return crops[i]; }, rects, label_map, num_bands);
+}
+
+cv::Mat multiBandBlend(const CropSource& source,
+                       const std::vector<cv::Rect>& rects,
+                       const cv::Mat& label_map, int num_bands) {
+    const int N = static_cast<int>(rects.size());
     const cv::Rect canvas_rect(0, 0, label_map.cols, label_map.rows);
 
     cv::detail::MultiBandBlender blender(/*try_gpu=*/false, num_bands);
@@ -82,12 +88,15 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
         // Crop-local view of the part that lies on the canvas.
         const cv::Rect on_canvas = rects[i] & canvas_rect;
         if (on_canvas.empty()) continue;
-        const cv::Mat img =
-            crops[i](cv::Rect(on_canvas.tl() - rects[i].tl(), on_canvas.size()));
-
         // Territory mask: 255 where this image (1-based index i+1) wins
         cv::Mat territory;
         cv::compare(label_map(on_canvas), i + 1, territory, cv::CMP_EQ);
+        // Weight 0 everywhere would contribute nothing: skip the load.
+        if (cv::countNonZero(territory) == 0) continue;
+
+        cv::Mat img = source(i);
+        CV_Assert(img.size() == rects[i].size() && img.type() == CV_32FC4);
+        img = img(cv::Rect(on_canvas.tl() - rects[i].tl(), on_canvas.size()));
 
         // Presence mask: where this image has opaque pixels
         cv::Mat alpha;
@@ -107,6 +116,7 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
         // pixels with the nearest valid colour first (no black-halo bleed).
         cv::Mat bgr, bgr_16s;
         cv::cvtColor(img(roi), bgr, cv::COLOR_BGRA2BGR);
+        img.release();
         // Pyramid reach ≈ 4·2^num_bands px (radius-2 kernel accumulated across
         // levels; 4× is empirically exact, 2× leaks). 8× = 2× safety margin.
         // int64: 8<<29 overflows int at the CLI's maximum --levels.
@@ -114,6 +124,7 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
             std::min<int64_t>(int64_t{8} << num_bands, INT_MAX));
         fillHoles(bgr, present(roi), reach);
         bgr.convertTo(bgr_16s, CV_16SC3, 255.0 * kFixedScale);
+        bgr.release();
 
         blender.feed(bgr_16s, mask(roi), on_canvas.tl() + roi.tl());
     }
@@ -124,9 +135,11 @@ cv::Mat multiBandBlend(const std::vector<cv::Mat>& crops,
     // Convert back to CV_8UC3, then re-attach alpha
     cv::Mat dst_8u;
     dst_bgr.convertTo(dst_8u, CV_8U, 1.0 / kFixedScale);
+    dst_bgr.release();
 
     std::vector<cv::Mat> chs;
     cv::split(dst_8u, chs);
+    dst_8u.release();
     chs.push_back(dst_mask);
 
     cv::Mat out;

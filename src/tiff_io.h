@@ -12,7 +12,11 @@ namespace tiffio {
 inline constexpr int kNoPos = std::numeric_limits<int>::min();
 
 struct TiffImage {
-    cv::Mat     mat;            // CV_32FC4 float BGRA (image crop, NOT full canvas)
+    cv::Mat     mat;            // CV_32FC4 float BGRA (image crop, NOT full canvas);
+                                // empty from readTiffInfo
+    int         width = 0;      // image size, set even when mat is not loaded
+    int         height = 0;
+    int         bits = 8;       // bits per sample in the file (8 or 16)
     int         x = 0;         // x offset in canvas (from tags or -xoff)
     int         y = 0;         // y offset in canvas (from tags or -yoff)
     int         canvas_w = 0;  // Pixar IMAGEFULLWIDTH tag (0 = not set)
@@ -29,7 +33,11 @@ struct TiffImage {
 // TIFF tags (default 0).
 TiffImage readTiff(const std::string& path, int xoff = kNoPos, int yoff = kNoPos);
 
-// Compute full canvas dimensions from a set of images.
+// Same checks and metadata as readTiff, but reads only the header (mat stays
+// empty): placement is planned for all images before any pixels are loaded.
+TiffImage readTiffInfo(const std::string& path, int xoff = kNoPos, int yoff = kNoPos);
+
+// Compute full canvas dimensions from a set of images (headers are enough).
 cv::Size canvasSize(const std::vector<TiffImage>& images);
 
 // Write a mat to a TIFF file (Deflate compressed with horizontal predictor,

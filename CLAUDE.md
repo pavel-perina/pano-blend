@@ -119,6 +119,17 @@ tools/colorize_mask.py      — OkLrCh palette visualization of label maps
   (computeError 1033→331 ms, blend 3929→2235 ms, write 5221→4118 ms);
   remaining hotspot is the fine-pass BK itself (~5 s on dense-error overlap)
 
+### Memory model (two passes, one image at a time)
+- `main` reads headers only (`readTiffInfo`); `accumulate` and `multiBandBlend`
+  pull pixels through a `CropSource` and drop each image before the next, so
+  every file is decoded twice (strips in parallel to pay for it). Blending
+  cannot be merged into the seam pass: later cuts still move territory.
+- The mosaic is stored at input depth (8U/16U), lossless because decoding uses
+  readTiff's exact scale constant. `graphCut` numbers participating pixels in
+  raster order; keep that order, BK's tie-breaking depends on it.
+- 9× ~4600×6200 16-bit, 15348×10363 canvas (2026-12): 8.2 → 3.5 GB peak,
+  164 → 158 s, output byte-identical; 2.4 GB with Hugin's `-f` ROI.
+
 ## OpenCV gotchas
 - `imread` always delivers BGR/BGRA regardless of file format
 - OKLch H field is in **degrees** (see `convLchToLab` in colors.cpp)
@@ -135,19 +146,18 @@ tools/colorize_mask.py      — OkLrCh palette visualization of label maps
 **Phases 0 and 1 are done.** Phase 1: `labelmap::accumulate` — one frozen
 order (Prim max-overlap from center), N−1 cuts, coherent at 3+-image overlaps,
 no stored per-pair masks. Phase 0: crop architecture — `placeOnCanvas` is
-gone; crops + placement rects flow through accumulate and multiBandBlend, so
-memory is one full-canvas mosaic + Σcrops instead of N×canvas (4×5000×3000
-chain: 4.7→2.2 GB peak). Remaining, in plan order: **Phase 2** remainder
+gone; crops + placement rects flow through accumulate and multiBandBlend.
+Images then load one at a time in each pass (`CropSource`), so memory is one
+full-canvas mosaic + one image, independent of N. Remaining, in plan order: **Phase 2** remainder
 (`-SeamMaskOnly`/`-LoadLabelMap` already split the passes at the CLI; still
 open: downsampled seam pass for very large canvases), **Phase 3** apron-tiled
 blend executor (also removes MultiBandBlender's full-canvas destination
 pyramids, the remaining big buffer besides the mosaic), **Phase 4** pyramidal
 BigTIFF output. All designed in **`doc/large-panorama-plan.md`**.
 
-### Performance (next wins, in order)
-1. **Band-only graph vertices**: fine-pass `graphCut` still allocates a vertex per
-   crop pixel; an index-remap of band pixels would shrink the BK graph ~10×.
-   This is the remaining hotspot (~5 s fine pass on a 1200×3000 dense overlap).
+### Performance
+Fine-pass `maxFlow` is the hotspot (8–10 s per seam on ~3500×6000 overlaps).
+Band-only graph vertices (done) cut its memory but not its time.
 
 ### SmartBlend parity (not yet implemented)
 1. **Distance error terms (DER/DEC)** — distance-based cost biasing seam toward

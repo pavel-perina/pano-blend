@@ -2,6 +2,7 @@
 #include "seam.h"
 
 #include <cstdint>
+#include <limits>
 #include <print>
 
 namespace labelmap {
@@ -59,43 +60,89 @@ std::vector<int> placementOrder(const std::vector<cv::Rect>& rects) {
     return order;
 }
 
+// Mosaic storage ↔ float BGRA [0,1]. Decoding multiplies by the same constant
+// readTiff uses, so a sample survives the round trip bit for bit.
+template <class T>
+static void storePixel(cv::Mat& mosaic, int y, int x, const cv::Vec4f& px) {
+    constexpr float kMax = static_cast<float>(std::numeric_limits<T>::max());
+    auto& dst = mosaic.ptr<cv::Vec<T, 4>>(y)[x];
+    for (int c = 0; c < 4; ++c) dst[c] = cv::saturate_cast<T>(px[c] * kMax);
+}
+
+template <class T>
+static cv::Mat decodeView(const cv::Mat& stored) {
+    constexpr float kScale = 1.0f / static_cast<float>(std::numeric_limits<T>::max());
+    cv::Mat out(stored.size(), CV_32FC4);
+    cv::parallel_for_(cv::Range(0, stored.rows), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const T* src = stored.ptr<T>(y);
+            float*   dst = out.ptr<float>(y);
+            for (int i = 0; i < stored.cols * 4; ++i) dst[i] = src[i] * kScale;
+        }
+    });
+    return out;
+}
+
 cv::Mat accumulate(const std::vector<cv::Mat>& crops,
                    const std::vector<cv::Rect>& rects,
                    cv::Size canvas,
                    const std::vector<int>& order,
                    bool grayscale,
                    const StepCallback& on_step) {
-    const size_t N = crops.size();
-    CV_Assert(N > 0 && rects.size() == N && order.size() == N);
-    for (size_t i = 0; i < N; ++i)
-        CV_Assert(crops[i].size() == rects[i].size() && crops[i].type() == CV_32FC4);
+    CV_Assert(crops.size() == rects.size());
+    return accumulate([&](int i) { return crops[i]; }, rects, canvas, order,
+                      grayscale, on_step);
+}
+
+cv::Mat accumulate(const CropSource& source,
+                   const std::vector<cv::Rect>& rects,
+                   cv::Size canvas,
+                   const std::vector<int>& order,
+                   bool grayscale,
+                   const StepCallback& on_step,
+                   int mosaic_depth) {
+    const size_t N = rects.size();
+    CV_Assert(N > 0 && order.size() == N);
+    CV_Assert(mosaic_depth == CV_8U || mosaic_depth == CV_16U || mosaic_depth == CV_32F);
     const cv::Rect canvas_rect(0, 0, canvas.width, canvas.height);
 
     cv::Mat label(canvas, CV_16UC1, cv::Scalar(0));
     // Hard-cut composite of original pixels: each pixel holds its current
     // owner's value, so a newcomer is always cut against exactly the content
-    // it will neighbour. The only full-canvas float buffer — never blended.
-    cv::Mat mosaic(canvas, CV_32FC4, cv::Scalar(0, 0, 0, 0));
+    // it will neighbour. The only full-canvas image buffer — never blended.
+    cv::Mat mosaic(canvas, CV_MAKETYPE(mosaic_depth, 4), cv::Scalar(0, 0, 0, 0));
 
-    // Give idx's opaque pixels to idx where the view-local mask says
-    // newcomer (or unconditionally when mask is null, for the first image).
-    auto claim = [&](int idx, const cv::Mat* mask, cv::Rect view) {
-        const cv::Rect roi = rects[idx] & canvas_rect;
-        for (int y = roi.y; y < roi.y + roi.height; ++y) {
-            const cv::Vec4f* src = crops[idx].ptr<cv::Vec4f>(y - rects[idx].y);
-            const uint8_t*   m   = mask ? mask->ptr<uint8_t>(y - view.y) : nullptr;
-            cv::Vec4f*       dst = mosaic.ptr<cv::Vec4f>(y);
-            uint16_t*        lbl = label.ptr<uint16_t>(y);
-            for (int x = roi.x; x < roi.x + roi.width; ++x) {
-                if (src[x - rects[idx].x][3] <= 0.5f) continue;
-                if (m && m[x - view.x] != 255) continue;
-                dst[x] = src[x - rects[idx].x];
-                lbl[x] = static_cast<uint16_t>(idx + 1);
-            }
-        }
+    auto load = [&](int idx) {
+        cv::Mat crop = source(idx);
+        CV_Assert(crop.size() == rects[idx].size() && crop.type() == CV_32FC4);
+        return crop;
     };
 
-    claim(order[0], nullptr, {});
+    // Give idx's opaque pixels to idx where |mask| says newcomer (everywhere
+    // when mask is empty). |img| (and mask) have their origin at |tl| on the
+    // canvas.
+    auto claim = [&](int idx, const cv::Mat& img, cv::Point tl, const cv::Mat& mask) {
+        const cv::Rect roi = cv::Rect(tl, img.size()) & canvas_rect;
+        cv::parallel_for_(cv::Range(roi.y, roi.y + roi.height), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec4f* src = img.ptr<cv::Vec4f>(y - tl.y);
+                const uint8_t*   m   = mask.empty() ? nullptr : mask.ptr<uint8_t>(y - tl.y);
+                uint16_t*        lbl = label.ptr<uint16_t>(y);
+                for (int x = roi.x; x < roi.x + roi.width; ++x) {
+                    const cv::Vec4f& px = src[x - tl.x];
+                    if (px[3] <= 0.5f) continue;
+                    if (m && m[x - tl.x] != 255) continue;
+                    if (mosaic_depth == CV_8U)       storePixel<uint8_t>(mosaic, y, x, px);
+                    else if (mosaic_depth == CV_16U) storePixel<uint16_t>(mosaic, y, x, px);
+                    else                             mosaic.ptr<cv::Vec4f>(y)[x] = px;
+                    lbl[x] = static_cast<uint16_t>(idx + 1);
+                }
+            }
+        });
+    };
+
+    if (!(rects[order[0]] & canvas_rect).empty())
+        claim(order[0], load(order[0]), rects[order[0]].tl(), {});
 
     for (size_t k = 1; k < N; ++k) {
         const int idx = order[k];
@@ -111,7 +158,7 @@ cv::Mat accumulate(const std::vector<cv::Mat>& crops,
         if (overlap.empty()) {
             // Disconnected from everything placed so far: no cut to make,
             // the newcomer just claims its own coverage.
-            claim(idx, nullptr, {});
+            claim(idx, load(idx), rects[idx].tl(), {});
             continue;
         }
         std::println("  Seam {}/{}: image {} vs mosaic", k, N - 1, idx);
@@ -127,20 +174,23 @@ cv::Mat accumulate(const std::vector<cv::Mat>& crops,
         // Place the newcomer crop into a view-sized image.
         cv::Mat newcomer(view.size(), CV_32FC4, cv::Scalar(0, 0, 0, 0));
         const cv::Rect on_canvas = rects[idx] & canvas_rect;
-        crops[idx](cv::Rect(on_canvas.tl() - rects[idx].tl(), on_canvas.size()))
+        load(idx)(cv::Rect(on_canvas.tl() - rects[idx].tl(), on_canvas.size()))
             .copyTo(newcomer(cv::Rect(on_canvas.tl() - view.tl(), on_canvas.size())));
+
+        const cv::Mat mosaic_view =
+            mosaic_depth == CV_8U  ? decodeView<uint8_t>(mosaic(view)) :
+            mosaic_depth == CV_16U ? decodeView<uint16_t>(mosaic(view)) : mosaic(view);
 
         cv::Mat err(view.size(), CV_32FC1, cv::Scalar(seam::kNoOverlap));
         cv::Mat err_roi = err(cv::Rect(overlap.tl() - view.tl(), overlap.size()));
-        seam::computeError(mosaic(overlap),
+        seam::computeError(mosaic_view(cv::Rect(overlap.tl() - view.tl(), overlap.size())),
                            newcomer(cv::Rect(overlap.tl() - view.tl(), overlap.size())),
                            err_roi, grayscale);
 
-        const cv::Mat mosaic_view = mosaic(view);
         const cv::Mat mask = seam::findSeam(mosaic_view, newcomer, err);
         if (on_step)
             on_step({static_cast<int>(k), idx, view, err, mask, mosaic_view, newcomer});
-        claim(idx, &mask, view);
+        claim(idx, newcomer, view.tl(), mask);
     }
     return label;
 }

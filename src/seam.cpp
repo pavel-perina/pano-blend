@@ -5,6 +5,7 @@
 #include <opencv2/imgproc/detail/gcgraph.hpp>
 #include <cmath>
 #include <print>
+#include <vector>
 
 namespace seam {
 
@@ -51,6 +52,10 @@ void computeError(const cv::Mat& f1, const cv::Mat& f2, cv::Mat& err,
 // band > 0 participate; pixels at the band boundary get kHard T-weights based
 // on the coarse_mask (also crop-sized).
 //
+// Only participating pixels become vertices, numbered in raster order.  The
+// order matters: BK's result among equal-cost cuts depends on vertex and edge
+// order, so this picks the same cut as one vertex per crop pixel would.
+//
 // Returns a crop-sized CV_8UC1 mask (0=img1, 255=img2); single-image pixels
 // keep their own side.
 // ---------------------------------------------------------------------------
@@ -62,9 +67,21 @@ static cv::Mat graphCut(const cv::Mat& a1, const cv::Mat& a2, const cv::Mat& err
 
     constexpr float kHard = 1e6f;
 
-    const int n_vtx = H * W;
+    auto participates = [&](int y, int x) {
+        return a1.ptr<float>(y)[x] > 0.5f && a2.ptr<float>(y)[x] > 0.5f &&
+               (!use_band || band.ptr<uint8_t>(y)[x] != 0);
+    };
+    // row_start[y] = vertices in the rows above y
+    std::vector<int> row_start(H + 1, 0);
+    for (int y = 0; y < H; ++y) {
+        int n = 0;
+        for (int x = 0; x < W; ++x) n += participates(y, x);
+        row_start[y + 1] = row_start[y] + n;
+    }
+
+    const int n_vtx = row_start[H];
     cv::detail::GCGraph<float> graph;
-    graph.create(n_vtx, 2 * n_vtx);
+    graph.create(n_vtx, 4 * static_cast<unsigned>(n_vtx));  // 2 edges/px, both directions
     for (int i = 0; i < n_vtx; ++i) graph.addVtx();
     int n_edges = 0;
 
@@ -79,13 +96,13 @@ static cv::Mat graphCut(const cv::Mat& a1, const cv::Mat& a2, const cv::Mat& err
         const float*   da1 = (y+1 < H)   ? a1.ptr<float>(y+1) : nullptr;
         const float*   da2 = (y+1 < H)   ? a2.ptr<float>(y+1) : nullptr;
 
+        int next_idx  = row_start[y];      // vertex id of the next pixel here …
+        int next_down = row_start[y + 1];  // … and in the row below
         for (int x = 0; x < W; ++x) {
-            const int idx = y * W + x;
-            const bool in1 = ra1[x] > 0.5f;
-            const bool in2 = ra2[x] > 0.5f;
-
-            if (!(in1 && in2)) continue;
-            if (use_band && rb[x] == 0) continue;
+            const int down = next_down;    // id of (x, y+1), if it participates
+            if (y + 1 < H && participates(y + 1, x)) ++next_down;
+            if (!participates(y, x)) continue;
+            const int idx = next_idx++;
 
             // --- T-weights ---
             float tw_src = 0.0f, tw_snk = 0.0f;
@@ -143,7 +160,7 @@ static cv::Mat graphCut(const cv::Mat& a1, const cv::Mat& a2, const cv::Mat& err
                 const int dv = std::min(255, static_cast<int>(err.ptr<float>(y+1)[x] * 255.0f));
                 if (du + dv > 0) {
                     const float cap = static_cast<float>(du*du + dv*dv);
-                    graph.addEdges(idx, idx + W, cap, cap);
+                    graph.addEdges(idx, down, cap, cap);
                     ++n_edges;
                 }
             }
@@ -164,6 +181,7 @@ static cv::Mat graphCut(const cv::Mat& a1, const cv::Mat& a2, const cv::Mat& err
         const float* ra1 = a1.ptr<float>(y);
         const float* ra2 = a2.ptr<float>(y);
         uint8_t*     rm  = mask.ptr<uint8_t>(y);
+        int          idx = row_start[y];
         for (int x = 0; x < W; ++x) {
             const bool in1 = ra1[x] > 0.5f;
             const bool in2 = ra2[x] > 0.5f;
@@ -175,7 +193,7 @@ static cv::Mat graphCut(const cv::Mat& a1, const cv::Mat& a2, const cv::Mat& err
             } else if (!has_cut) {
                 rm[x] = use_band ? coarse_mask.ptr<uint8_t>(y)[x] : 0;
             } else {
-                rm[x] = graph.inSourceSegment(y * W + x) ? 0 : 255;
+                rm[x] = graph.inSourceSegment(idx++) ? 0 : 255;
             }
         }
     }

@@ -69,3 +69,16 @@ TEST(InputP2, TopRightPixelIsOpaque) {
     expectChannel(px[0],  8);   // B
     expectChannel(px[3], 255);  // A — fully opaque
 }
+
+// Header-only read: same metadata as the full read, no pixels.
+TEST(ReadTiffInfo, MatchesFullReadWithoutPixels) {
+    const auto info = tiffio::readTiffInfo(TEST_DATA_DIR "/p2.tif");
+    const auto full = tiffio::readTiff(TEST_DATA_DIR "/p2.tif");
+    EXPECT_TRUE(info.mat.empty());
+    EXPECT_EQ(info.width,  full.mat.cols);
+    EXPECT_EQ(info.height, full.mat.rows);
+    EXPECT_EQ(info.bits,   8);
+    EXPECT_EQ(info.x, full.x);
+    EXPECT_EQ(info.y, full.y);
+    EXPECT_EQ(info.grayscale, full.grayscale);
+}
